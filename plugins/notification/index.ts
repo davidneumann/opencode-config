@@ -100,18 +100,41 @@ export default Plugin.define({
 })
 
 async function pushover(title: string, message: string): Promise<string> {
-  const token = process.env.PUSHOVER_TOKEN
-  const user = process.env.PUSHOVER_USER ?? process.env.PUSHOVER_USER_KEY
-  if (!token || !user) return "skipped-no-credentials"
+  const creds = await pushoverCredentials()
+  if (!creds) return "skipped-no-credentials"
   const response = await fetch(PUSHOVER_ENDPOINT, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ token, user, title, message }),
+    body: JSON.stringify({ token: creds.token, user: creds.user, title, message }),
   })
   if (!response.ok) {
     throw new Error(`pushover ${response.status}: ${await response.text()}`)
   }
   return "pushed"
+}
+
+// Credentials come from the environment when the server was started with
+// them, or from ~/.config/opencode/pushover.env so they can be added or
+// rotated without restarting the service. The file is machine-local and
+// gitignored; never commit it.
+async function pushoverCredentials(): Promise<{ token: string; user: string } | undefined> {
+  const envToken = process.env.PUSHOVER_TOKEN
+  const envUser = process.env.PUSHOVER_USER ?? process.env.PUSHOVER_USER_KEY
+  if (envToken && envUser) return { token: envToken, user: envUser }
+  try {
+    const text = await Bun.file(`${process.env.HOME}/.config/opencode/pushover.env`).text()
+    const vars = new Map<string, string>()
+    for (const line of text.split("\n")) {
+      const match = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"?([^"#\n]*)"?\s*(?:#.*)?$/)
+      if (match) vars.set(match[1], match[2])
+    }
+    const token = vars.get("PUSHOVER_TOKEN")
+    const user = vars.get("PUSHOVER_USER") ?? vars.get("PUSHOVER_USER_KEY")
+    if (token && user) return { token, user }
+  } catch {
+    // no pushover.env
+  }
+  return undefined
 }
 
 async function debug(entry: Record<string, unknown>) {
