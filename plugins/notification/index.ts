@@ -16,6 +16,11 @@ const TYPES = [
   "session.status",
 ] as const
 
+// Push a phone notification only when the session has gone unattended for
+// this long (mirrors the old tuios rule: machine or terminal idle).
+const UNATTENDED_AFTER_MS = 120_000
+
+const PUSHOVER_ENDPOINT = "https://api.pushover.net/1/messages.json"
 const DEBUG_FILE = "/tmp/opencode_debug.jsonl"
 const STATE_FILE = "/tmp/opencode_notification_state.json"
 
@@ -73,7 +78,17 @@ export default Plugin.define({
             await $`notify-send ${title} ${body}`
             await $`play -n synth 0.10 tri 600 : synth 0.10 tri 800 : synth 0.12 tri 1000 vol -18dB`.quiet()
           }
-          await debug({ instance, event: event.type, sessionID, directory, title, body, action: "notified" })
+
+          // Phone push, only when nobody is watching the session.
+          const viewed = session?.time?.viewed ?? 0
+          let push: string
+          if (Date.now() - viewed <= UNATTENDED_AFTER_MS) {
+            push = "skipped-watching"
+          } else {
+            push = await pushover(title, body)
+          }
+
+          await debug({ instance, event: event.type, sessionID, directory, title, body, action: "notified", push })
         } catch (error) {
           process.stderr.write(`[notification] failed: ${String(error)}\n`)
         }
@@ -83,6 +98,21 @@ export default Plugin.define({
     return () => controller.abort()
   },
 })
+
+async function pushover(title: string, message: string): Promise<string> {
+  const token = process.env.PUSHOVER_TOKEN
+  const user = process.env.PUSHOVER_USER ?? process.env.PUSHOVER_USER_KEY
+  if (!token || !user) return "skipped-no-credentials"
+  const response = await fetch(PUSHOVER_ENDPOINT, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ token, user, title, message }),
+  })
+  if (!response.ok) {
+    throw new Error(`pushover ${response.status}: ${await response.text()}`)
+  }
+  return "pushed"
+}
 
 async function debug(entry: Record<string, unknown>) {
   await appendFile(DEBUG_FILE, JSON.stringify({ at: new Date().toISOString(), ...entry }) + "\n")
