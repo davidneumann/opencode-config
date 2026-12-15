@@ -5,7 +5,6 @@ import { hostname } from "node:os"
 import { $ } from "bun"
 
 const isMac = process.platform === "darwin"
-const machine = hostname().split(".")[0] ?? hostname()
 
 // Turn-completion signals. v2.5 emits session.execution.* (not session.idle)
 // for `opencode run` sessions; session.idle / session.status cover interactive
@@ -23,6 +22,10 @@ const DONE_TYPES = [
 // much as a finished turn — arguably more.
 const STUCK_TYPES = ["permission.asked", "form.created"] as const
 
+// Completion notifications wait this long so the session's auto-generated
+// title exists; if the person resumes the session in that window, the
+// notification is dropped instead. Stuck notifications are immediate.
+const TITLE_DELAY_MS = 10_000
 // Push a phone notification only when the session has gone unattended for
 // this long (mirrors the old tuios rule: machine or terminal idle).
 const UNATTENDED_AFTER_MS = 120_000
@@ -43,19 +46,11 @@ export default Plugin.define({
     const instance = ctx.location.directory
     const controller = new AbortController()
 
-    const handle = async (input: { kind: "done" | "stuck"; sessionID: string; body: string }) => {
-      const session = await ctx.session.get({ sessionID: input.sessionID })
-
-      // A subagent finishing is noise inside a turn; a subagent stuck on a
-      // prompt blocks the turn, so stuck notifications include children.
-      if (session?.parentID && input.kind === "done") {
-        await debug({ instance, kind: input.kind, sessionID: input.sessionID, action: "skipped-child" })
-        return
-      }
-
-      // Instances for every location receive the same event, and they share
-      // one single-threaded server process, so a synchronous check-and-set
-      // cannot interleave.
+    // Synchronous dedupe, then the work runs detached so a delayed
+    // completion never holds back an immediate stuck notification. The
+    // check-and-set is sync, so instances for every location — one shared
+    // single-threaded server process — cannot interleave.
+    const dispatch = (input: { kind: "done" | "stuck"; sessionID: string; body: string; eventMs: number }) => {
       const key = `${input.kind}:${input.sessionID}`
       const window = input.kind === "done" ? DONE_DEDUPE_MS : STUCK_DEDUPE_MS
       let duplicate = false
@@ -66,41 +61,69 @@ export default Plugin.define({
         // no state file yet
       }
       if (duplicate) {
-        await debug({ instance, kind: input.kind, sessionID: input.sessionID, action: "skipped-duplicate" })
+        void debug({ instance, kind: input.kind, sessionID: input.sessionID, action: "skipped-duplicate" })
         return
       }
       writeFileSync(STATE_FILE, JSON.stringify({ key, at: Date.now() }))
 
-      const project = session?.location?.directory?.split("/").pop() ?? "opencode"
-      const title = ["OpenCode", machine, project].join(" · ")
-      const message = session?.title ? `${input.body} — ${truncate(session.title, 70)}` : input.body
+      void (async () => {
+        try {
+          let session = await ctx.session.get({ sessionID: input.sessionID })
 
-      if (isMac) {
-        const body = input.kind === "stuck" ? "Funk.aiff" : "Glass.aiff"
-        await $`osascript -e ${`display notification "${apple(message)}" with title "${apple(title)}"`}`
-        await $`afplay /System/Library/Sounds/${body}`
-      } else {
-        await $`notify-send ${title} ${message}`
-        await $`play -n synth 0.10 tri 600 : synth 0.10 tri 800 : synth 0.12 tri 1000 vol -18dB`.quiet()
-      }
+          // A subagent finishing is noise inside a turn; a subagent stuck on
+          // a prompt blocks the turn, so stuck notifications include children.
+          if (session?.parentID && input.kind === "done") {
+            await debug({ instance, kind: input.kind, sessionID: input.sessionID, action: "skipped-child" })
+            return
+          }
 
-      // Phone push, only when nobody is watching the session. Stuck work is
-      // high priority so it stands apart from completion pushes.
-      const viewed = session?.time?.viewed ?? 0
-      let push: string
-      if (Date.now() - viewed <= UNATTENDED_AFTER_MS) {
-        push = "skipped-watching"
-      } else {
-        push = await pushover(title, message, input.kind === "stuck" ? 1 : 0)
-      }
+          // Wait for the session's title, then re-read the session: it may
+          // have been resumed, in which case there is nothing to report.
+          if (input.kind === "done" && TITLE_DELAY_MS > 0) {
+            await new Promise((resolve) => setTimeout(resolve, TITLE_DELAY_MS))
+            session = (await ctx.session.get({ sessionID: input.sessionID })) ?? session
+            const busy = session?.time?.busy ?? 0
+            if (busy > input.eventMs + 1_000) {
+              await debug({ instance, kind: input.kind, sessionID: input.sessionID, action: "skipped-resumed" })
+              return
+            }
+          }
 
-      await debug({ instance, kind: input.kind, sessionID: input.sessionID, project, title, message, action: "notified", push })
+          const project = session?.location?.directory?.split("/").pop() ?? "opencode"
+          const title = ["OpenCode", machineLabel(), project].join(" · ")
+          const message = session?.title ? `${input.body} — ${truncate(session.title, 70)}` : input.body
+
+          if (isMac) {
+            const sound = input.kind === "stuck" ? "Funk.aiff" : "Glass.aiff"
+            await $`osascript -e ${`display notification "${apple(message)}" with title "${apple(title)}"`}`
+            await $`afplay /System/Library/Sounds/${sound}`
+          } else {
+            await $`notify-send ${title} ${message}`
+            await $`play -n synth 0.10 tri 600 : synth 0.10 tri 800 : synth 0.12 tri 1000 vol -18dB`.quiet()
+          }
+
+          // Phone push, only when nobody is watching the session. Stuck work
+          // is high priority so it stands apart from completion pushes.
+          const viewed = session?.time?.viewed ?? 0
+          let push: string
+          if (Date.now() - viewed <= UNATTENDED_AFTER_MS) {
+            push = "skipped-watching"
+          } else {
+            push = await pushover(title, message, input.kind === "stuck" ? 1 : 0)
+          }
+
+          await debug({ instance, kind: input.kind, sessionID: input.sessionID, project, title, message, action: "notified", push })
+        } catch (error) {
+          process.stderr.write(`[notification] failed: ${String(error)}\n`)
+        }
+      })()
     }
 
     void (async () => {
       for await (const event of ctx.event.subscribe({ types: [...DONE_TYPES, ...STUCK_TYPES], signal: controller.signal })) {
         try {
           const data = (event as { data: Record<string, unknown> }).data
+          const eventMs = (event as { created: number }).created
 
           if (event.type === "permission.asked") {
             const sessionID = data.sessionID as string | undefined
@@ -108,14 +131,14 @@ export default Plugin.define({
             const action = String(data.action ?? "action")
             const resource = Array.isArray(data.resources) ? String(data.resources[0] ?? "") : ""
             const detail = String(data.message ?? [action, resource].filter(Boolean).join(": "))
-            await handle({ kind: "stuck", sessionID, body: `⚠️ Needs approval — ${truncate(detail, 90)}` })
+            dispatch({ kind: "stuck", sessionID, body: `⚠️ Needs approval — ${truncate(detail, 90)}`, eventMs })
             continue
           }
 
           if (event.type === "form.created") {
             const form = data.form as { sessionID?: string; title?: string } | undefined
             if (!form?.sessionID) continue
-            await handle({ kind: "stuck", sessionID: form.sessionID, body: `❓ Question — ${truncate(String(form.title ?? "waiting for your answer"), 90)}` })
+            dispatch({ kind: "stuck", sessionID: form.sessionID, body: `❓ Question — ${truncate(String(form.title ?? "waiting for your answer"), 90)}`, eventMs })
             continue
           }
 
@@ -129,7 +152,7 @@ export default Plugin.define({
               : event.type === "session.execution.interrupted"
                 ? "⛔ Task interrupted"
                 : "✅ Task completed"
-          await handle({ kind: "done", sessionID, body })
+          dispatch({ kind: "done", sessionID, body, eventMs })
         } catch (error) {
           process.stderr.write(`[notification] failed: ${String(error)}\n`)
         }
@@ -140,6 +163,22 @@ export default Plugin.define({
   },
 })
 
+// A short machine name for notification titles: MACHINE_LABEL from the
+// environment or pushover.env wins; otherwise the hostname's first label
+// with the user's own name prefix removed ("Davids-Mac-Studio" ->
+// "Mac-Studio").
+function machineLabel() {
+  const configured = process.env.MACHINE_LABEL ?? fileValue("MACHINE_LABEL")
+  if (configured) return configured
+  const label = hostname().split(".")[0] ?? "opencode"
+  const user = process.env.USER ?? ""
+  return user ? label.replace(new RegExp(`^${escapeRegExp(user)}s?[-_]?`, "i"), "") : label
+}
+
+function escapeRegExp(text: string) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
 function apple(text: string) {
   return text.replaceAll('"', '\\"')
 }
@@ -149,12 +188,13 @@ function truncate(text: string, max: number) {
 }
 
 async function pushover(title: string, message: string, priority: number): Promise<string> {
-  const creds = await pushoverCredentials()
-  if (!creds) return "skipped-no-credentials"
+  const token = process.env.PUSHOVER_TOKEN ?? fileValue("PUSHOVER_TOKEN")
+  const user = process.env.PUSHOVER_USER ?? process.env.PUSHOVER_USER_KEY ?? fileValue("PUSHOVER_USER") ?? fileValue("PUSHOVER_USER_KEY")
+  if (!token || !user) return "skipped-no-credentials"
   const response = await fetch(PUSHOVER_ENDPOINT, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ token: creds.token, user: creds.user, title, message, priority }),
+    body: JSON.stringify({ token, user, title, message, priority }),
   })
   if (!response.ok) {
     throw new Error(`pushover ${response.status}: ${await response.text()}`)
@@ -162,24 +202,16 @@ async function pushover(title: string, message: string, priority: number): Promi
   return "pushed"
 }
 
-// Credentials come from the environment when the server was started with
-// them, or from ~/.config/opencode/pushover.env so they can be added or
-// rotated without restarting the service. The file is machine-local and
-// gitignored; never commit it.
-async function pushoverCredentials(): Promise<{ token: string; user: string } | undefined> {
-  const envToken = process.env.PUSHOVER_TOKEN
-  const envUser = process.env.PUSHOVER_USER ?? process.env.PUSHOVER_USER_KEY
-  if (envToken && envUser) return { token: envToken, user: envUser }
+// Values may come from the environment the server was started with, or from
+// ~/.config/opencode/pushover.env so they can be added or rotated without
+// restarting the service. That file is machine-local and gitignored; never
+// commit it.
+function fileValue(name: string): string | undefined {
   try {
-    const text = await Bun.file(`${process.env.HOME}/.config/opencode/pushover.env`).text()
-    const vars = new Map<string, string>()
-    for (const line of text.split("\n")) {
+    for (const line of readFileSync(`${process.env.HOME}/.config/opencode/pushover.env`, "utf8").split("\n")) {
       const match = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"?([^"#\n]*)"?\s*(?:#.*)?$/)
-      if (match) vars.set(match[1], match[2])
+      if (match?.[1] === name && match[2]) return match[2]
     }
-    const token = vars.get("PUSHOVER_TOKEN")
-    const user = vars.get("PUSHOVER_USER") ?? vars.get("PUSHOVER_USER_KEY")
-    if (token && user) return { token, user }
   } catch {
     // no pushover.env
   }
