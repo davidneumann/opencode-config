@@ -6,7 +6,6 @@ package-lock.json
 bun.lock
 pushover.env
 opencode.json
-opencode.json.bak
-opencode.json.bak-uc1
+opencode.json.bak*
 service.json
 .caveman-active

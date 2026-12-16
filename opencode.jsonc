@@ -1,17 +1,38 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "mcp": {
-    "codegraph": {
-      "type": "local",
-      "command": [
-        "codegraph",
-        "serve",
-        "--mcp"
-      ],
-      "enabled": true
+  // Local models come only through the studio router (:8100), which
+  // coordinates swapping between the MLX and llama.cpp backends.
+  // The direct omlx (:8000) and llamaswap (:8081) provider entries were
+  // removed on purpose: bypassing the router can load models on both
+  // backends at once and blow up Mac Studio memory.
+  "providers": {
+    "studio": {
+      "name": "studio router (all models, auto-swap)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://192.168.1.167:8100/v1",
+        "apiKey": "local"
+      },
+      "models": {
+        "qwen3.8-flash-next": { "name": "Flash-Next 125B (depth)" },
+        "qwen4-35b-a3b-q4km": { "name": "35B-A3B GGUF (speed, 80 t/s)" },
+        "qwen4-35b-a3b": { "name": "35B-A3B MLX oQ4h (oMLX)" },
+        "qwen3.8-27b-q6k": { "name": "27B Q6_K GGUF (review)" },
+        "qwen3.8-27b-q8": { "name": "27B Q8_0 GGUF (correctness)" },
+        "qwen3.8-27b": { "name": "27B oQ4h MLX (oMLX)" }
+      }
     }
   },
-  "plugins": [
-    "./plugins/notification"
-  ]
+  "mcp": {
+    "servers": {
+      "codegraph": {
+        "type": "local",
+        "command": ["codegraph", "serve", "--mcp"]
+      },
+      "gitnexus": {
+        "type": "local",
+        "command": ["/Users/david/.local/share/fnm/aliases/default/bin/gitnexus", "mcp"]
+      }
+    }
+  }
 }
