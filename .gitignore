@@ -1,10 +1,6 @@
 node_modules
 graphify-out/
 .gitnexus/
-package.json
-package-lock.json
-bun.lock
 pushover.env
-opencode.json
 service.json
 .caveman-active
