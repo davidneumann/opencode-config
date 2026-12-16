@@ -43,6 +43,9 @@
     }
   },
   "mcp": {
+    // Cross-platform: bare command names resolved from PATH (no absolute paths).
+    // Linux:   ~/.local/bin (codegraph) + fnm default bin (gitnexus), wired in ~/.bashrc
+    // macOS:   same layout; ensure fnm env is sourced in your shell rc
     "servers": {
       "codegraph": {
         "type": "local",
@@ -50,7 +53,7 @@
       },
       "gitnexus": {
         "type": "local",
-        "command": ["/Users/david/.local/share/fnm/aliases/default/bin/gitnexus", "mcp"]
+        "command": ["gitnexus", "mcp"]
       }
     }
   }
