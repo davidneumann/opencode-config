@@ -5,21 +5,40 @@
   // The direct omlx (:8000) and llamaswap (:8081) provider entries were
   // removed on purpose: bypassing the router can load models on both
   // backends at once and blow up Mac Studio memory.
+  //
+  // limit.context is the REAL window. Without it OpenCode assumes the
+  // 200K fallback, budgets compaction against that, and the session dies
+  // at the actual ceiling mid-task. Values match the live servers:
+  // Flash-Next 131072 (oMLX serving cap) · GGUFs 65536 (llama-swap
+  // --ctx-size 65536).
   "providers": {
     "studio": {
-      "name": "studio router (all models, auto-swap)",
+      "name": "studio router (auto-swap)",
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
         "baseURL": "http://192.168.1.167:8100/v1",
         "apiKey": "local"
       },
       "models": {
-        "qwen3.8-flash-next": { "name": "Flash-Next 125B (depth)" },
-        "qwen4-35b-a3b-q4km": { "name": "35B-A3B GGUF (speed, 80 t/s)" },
-        "qwen4-35b-a3b": { "name": "35B-A3B MLX oQ4h (oMLX)" },
-        "qwen3.8-27b-q6k": { "name": "27B Q6_K GGUF (review)" },
-        "qwen3.8-27b-q8": { "name": "27B Q8_0 GGUF (correctness)" },
-        "qwen3.8-27b": { "name": "27B oQ4h MLX (oMLX)" }
+        // 3 models, each on its measured-best stack (Benchmarks.md UC1
+        // "honest comparison"): 35B-A3B GGUF 80 t/s vs MLX 30-36 · 27B
+        // GGUF 25 vs MLX ~18 · Flash-Next is oMLX-only (GGUF rejected).
+        // 27B = Q8_0: beats Q6_K on both llama-bench axes (tg 19.9 vs 18.6,
+        // pp 216 vs 183) at higher fidelity; nothing co-resides, so the
+        // extra 7GB is free. The MLX twins and Q6_K are still served by the
+        // router (:8100/v1/models) — just not listed here.
+        "qwen3.8-flash-next": {
+          "name": "Flash-Next 125B (depth)",
+          "limit": { "context": 131072 }
+        },
+        "qwen4-35b-a3b-q4km": {
+          "name": "35B-A3B GGUF (speed, 80 t/s)",
+          "limit": { "context": 65536 }
+        },
+        "qwen3.8-27b-q8": {
+          "name": "27B Q8_0 GGUF (review)",
+          "limit": { "context": 65536 }
+        }
       }
     }
   },
