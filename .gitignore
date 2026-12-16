@@ -1,0 +1,12 @@
+node_modules
+graphify-out/
+.gitnexus/
+package.json
+package-lock.json
+bun.lock
+pushover.env
+opencode.json
+opencode.json.bak
+opencode.json.bak-uc1
+service.json
+.caveman-active

@@ -29,6 +29,19 @@ const TITLE_DELAY_MS = 10_000
 // Push a phone notification only when the session has gone unattended for
 // this long (mirrors the old tuios rule: machine or terminal idle).
 const UNATTENDED_AFTER_MS = 120_000
+// An interrupt can leave a queued prompt that the runner promotes a few
+// seconds after the event: the turn restarts before the title-delay re-read,
+// so wait past that window before treating a turn as really over (observed:
+// interrupted at T, busy again at T+17s).
+const RESUME_SETTLE_MS = 15_000
+// A resumed turn is watched for its real completion, because the runner can
+// continue an interrupted session without emitting completion events. The
+// watch polls at this interval and gives up after this long.
+const WATCH_POLL_MS = 20_000
+const WATCH_MAX_MS = 15 * 60_000
+// An announcement this recent (by any instance) stands down later carriers of
+// the same completion: the event path and the watch path can both fire.
+const RECENTLY_NOTIFIED_MS = 60_000
 // One completion push per turn; one stuck push per session per 5 minutes, so
 // a session asking for several approvals in a row does not buzz the phone.
 const DONE_DEDUPE_MS = 10_000
@@ -37,6 +50,9 @@ const STUCK_DEDUPE_MS = 300_000
 const PUSHOVER_ENDPOINT = "https://api.pushover.net/1/messages.json"
 const DEBUG_FILE = "/tmp/opencode_debug.jsonl"
 const STATE_FILE = "/tmp/opencode_notification_state.json"
+// Announcement markers, keyed `${kind}:${sessionID}`, so only one instance
+// reports a completion no matter how many paths saw it.
+const NOTIFIED_FILE = "/tmp/opencode_notified_state.json"
 
 export default Plugin.define({
   id: "notification",
@@ -78,16 +94,39 @@ export default Plugin.define({
           }
 
           // Wait for the session's title, then re-read the session: it may
-          // have been resumed, in which case there is nothing to report.
+          // have been resumed, in which case the turn the event reported is
+          // already old news.
           if (input.kind === "done" && TITLE_DELAY_MS > 0) {
-            await new Promise((resolve) => setTimeout(resolve, TITLE_DELAY_MS))
+            await new Promise((resolve) => setTimeout(resolve, TITLE_DELAY_MS + RESUME_SETTLE_MS))
             session = (await ctx.session.get({ sessionID: input.sessionID })) ?? session
             const busy = session?.time?.busy ?? 0
             if (busy > input.eventMs + 1_000) {
-              await debug({ instance, kind: input.kind, sessionID: input.sessionID, action: "skipped-resumed" })
-              return
+              // The runner promoted a queued prompt after the turn ended:
+              // work is continuing that this event says nothing about, and no
+              // completion event may follow it (observed after interrupts).
+              // Watch until that work settles so the phone hears about its
+              // real end.
+              await debug({ instance, kind: input.kind, sessionID: input.sessionID, action: "watching-resumed" })
+              const settled = await waitForSettle((id) => ctx.session.get({ sessionID: id }), input.sessionID, busy)
+              if (!settled) {
+                await debug({ instance, kind: input.kind, sessionID: input.sessionID, action: "watch-expired" })
+                return
+              }
+              session = (await ctx.session.get({ sessionID: input.sessionID })) ?? session
+              // The turn that actually finished is the resumed one.
+              input = {
+                ...input,
+                body: session?.outcome === "failed" ? "❌ Task failed" : "✅ Task completed",
+                eventMs: session?.time?.idle ?? input.eventMs,
+              }
             }
           }
+
+          if (notifiedRecently(input.kind, input.sessionID)) {
+            await debug({ instance, kind: input.kind, sessionID: input.sessionID, action: "skipped-notified" })
+            return
+          }
+          markNotified(input.kind, input.sessionID)
 
           const project = session?.location?.directory?.split("/").pop() ?? "opencode"
           const title = ["OpenCode", machineLabel(), project].join(" · ")
@@ -162,6 +201,58 @@ export default Plugin.define({
     return () => controller.abort()
   },
 })
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+// Poll a resumed session until the work that took over finishes: an interrupt
+// can promote a queued prompt into a continuation that ends without emitting
+// completion events, so the watch is the only carrier of its outcome. Another
+// continuation starting resets the bar — only the last one counts as the end.
+async function waitForSettle(
+  get: (sessionID: string) => Promise<{ time?: { busy?: number; idle?: number } } | undefined | null>,
+  sessionID: string,
+  busyAt: number,
+): Promise<boolean> {
+  const deadline = Date.now() + WATCH_MAX_MS
+  let lastBusy = busyAt
+  while (Date.now() < deadline) {
+    await sleep(WATCH_POLL_MS)
+    let session: Awaited<ReturnType<typeof get>>
+    try {
+      session = await get(sessionID)
+    } catch {
+      return false
+    }
+    const busy = session?.time?.busy ?? 0
+    const idle = session?.time?.idle ?? 0
+    if (busy > lastBusy) lastBusy = busy
+    if (lastBusy > 0 && idle >= lastBusy) return true
+  }
+  return false
+}
+
+// Record and read announcement markers; same sync-file discipline as the
+// dedupe state, so instances on one machine serialize without locks.
+function markNotified(kind: string, sessionID: string) {
+  try {
+    writeFileSync(NOTIFIED_FILE, JSON.stringify({ ...notifiedState(), [`${kind}:${sessionID}`]: Date.now() }))
+  } catch {
+    // a failed marker can only cost one duplicate notification
+  }
+}
+
+function notifiedRecently(kind: string, sessionID: string): boolean {
+  const at = notifiedState()[`${kind}:${sessionID}`] ?? 0
+  return Date.now() - at < RECENTLY_NOTIFIED_MS
+}
+
+function notifiedState(): Record<string, number> {
+  try {
+    return JSON.parse(readFileSync(NOTIFIED_FILE, "utf8")) as Record<string, number>
+  } catch {
+    return {}
+  }
+}
 
 // A short machine name for notification titles: MACHINE_LABEL from the
 // environment or pushover.env wins; otherwise the hostname's first label
