@@ -9,8 +9,12 @@
   // limit.context is the REAL window. Without it OpenCode assumes the
   // 200K fallback, budgets compaction against that, and the session dies
   // at the actual ceiling mid-task. Values match the live servers:
-  // Flash-Next 131072 (oMLX serving cap) · GGUFs 65536 (llama-swap
-  // --ctx-size 65536).
+  // Flash-Next 131072 (oMLX serving cap) · 27B 65536 per agent ·
+  // 35B 262144 = --kv-unified-per-slot 262144 (one powerful agent policy,
+  // 2026-12-17). OpenCode auto-compacts at limit minus max(15%, 16k):
+  // 35B at ~223k, Flash-Next ~111k, 27B ~49.5k tokens.
+  // Several sessions at once are fine: the router queues past 2 in flight and
+  // holds requests that do not fit the model's KV pool until it is free.
   "providers": {
     "studio": {
       "name": "studio router (auto-swap)",
@@ -33,7 +37,7 @@
         },
         "qwen4-35b-a3b-q4km": {
           "name": "35B-A3B GGUF (speed, 80 t/s)",
-          "limit": { "context": 65536 }
+          "limit": { "context": 262144 }
         },
         "qwen3.8-27b-q8": {
           "name": "27B Q8_0 GGUF (review)",
