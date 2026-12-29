@@ -6,6 +6,10 @@
     "volume": 0.4
   },
   "session": {
-    "thinking": "hide"
+    "thinking": "hide",
+    "sidebar": "hide"
+  },
+  "tabs": {
+    "mode": "off"
   }
 }
