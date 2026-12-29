@@ -52,7 +52,7 @@ Dedicated notes directory (already created): ${dir}
 
 ## Compaction
 - At each logical breaking point (subtask complete, exploration finished, plan settled): write a checkpoint note to the notes directory.
-- Compaction is GATED: compact_session is REJECTED while context usage is below ~${kFmt(floor)}. Check the "Context usage" line — do NOT call compact_session below the floor; keep working.
+- Compaction is GATED: compact_session is REJECTED while context usage is below ~${kFmt(floor)} (the rejection tells you the measured usage) — do NOT retry below the floor; keep working.
 - ${kFmt(floor)}–${kFmt(urgent)}: start looking for a good logical break; compact at the next clean one.
 - At/above ~${kFmt(urgent)}: VERY HIGH PRIORITY. Finish the current atomic step, write checkpoint note, then compact at the very next logical break. Do not start new large subtasks.
 - Never compact mid-task. Never let context drift far past ${kFmt(urgent)}.`
@@ -204,9 +204,13 @@ export default Plugin.define({
       })
     })
 
-    // Per-request: studio models get the protocol + notes dir + a live usage
-    // readout; everything else loses the compact_session tool from its
-    // request snapshot.
+    // Per-request: studio models get the protocol + notes dir; everything else
+    // loses the compact_session tool from its request snapshot.
+    // IMPORTANT: keep the system prompt byte-stable across turns. The live
+    // "Context usage" number used to be pushed here, which changed the prompt
+    // prefix every ~1K tokens and invalidated llama.cpp's prompt cache (and a
+    // Qwen hybrid state without a nearby checkpoint forces a full re-prefill).
+    // Usage is tracked in `usage` for compact_session's gate instead.
     const ensured = new Set()
     await ctx.session.hook("context", async (event) => {
       if (!SMALL_PROVIDERS.has(event.model?.providerID)) {
@@ -223,16 +227,6 @@ export default Plugin.define({
       if (est == null) est = await contextEstimate(event.sessionID)
       usage.set(event.sessionID, est)
       event.system.push({ type: "text", text: directions(dir, limit, FLOOR, URGENT) })
-      if (est != null) {
-        const zone =
-          est >= URGENT ? "URGENT — compact at next logical break" :
-          est >= FLOOR ? "floor reached — compact at next good break" :
-          "below floor — do not compact"
-        event.system.push({
-          type: "text",
-          text: `Context usage: ~${kFmt(est)} of ~${kFmt(limit)} tokens. Floor: ${kFmt(FLOOR)}. Urgent: ${kFmt(URGENT)}. Status: ${zone}.`,
-        })
-      }
       if (!debuggedHook) {
         debuggedHook = true
         const { writeFile } = await import("node:fs/promises")
